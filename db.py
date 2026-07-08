@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 import asyncpg
 
@@ -13,6 +14,12 @@ _MIGRATIONS: tuple[str, ...] = (
     "CREATE EXTENSION IF NOT EXISTS vector",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS summary_at_msg_id BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS facts_json TEXT NOT NULL DEFAULT '{}'",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone TEXT",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS tz_asked_at TIMESTAMPTZ",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS next_proactive_at TIMESTAMPTZ",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS next_proactive_kind TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_users_next_proactive "
+    "ON users (next_proactive_at) WHERE next_proactive_at IS NOT NULL",
     f"""
     CREATE TABLE IF NOT EXISTS message_embeddings (
         chunk_id     BIGSERIAL PRIMARY KEY,
@@ -69,7 +76,7 @@ async def ensure_user(user_id: int, username: str | None, first_name: str | None
             ON CONFLICT (user_id) DO UPDATE
                 SET tg_username = EXCLUDED.tg_username,
                     first_name  = EXCLUDED.first_name
-            RETURNING user_id, is_banned, summary
+            RETURNING user_id, is_banned, summary, timezone, next_proactive_at
             """,
             user_id,
             username,
@@ -88,7 +95,8 @@ async def get_profile(user_id: int) -> dict:
     async with pool().acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT first_name, tg_username, summary, facts_json, summary_at_msg_id
+            SELECT first_name, tg_username, summary, facts_json, summary_at_msg_id,
+                   timezone, tz_asked_at
             FROM users WHERE user_id = $1
             """,
             user_id,
@@ -97,6 +105,7 @@ async def get_profile(user_id: int) -> dict:
             return {
                 "first_name": None, "tg_username": None,
                 "summary": "", "facts_json": "{}", "summary_at_msg_id": 0,
+                "timezone": None, "tz_asked_at": None,
             }
         return dict(row)
 
@@ -111,6 +120,77 @@ async def get_facts(user_id: int) -> dict:
     except (ValueError, TypeError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+# ---------------- Proactive scheduling ----------------
+
+async def set_timezone(user_id: int, tz: str) -> None:
+    async with pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET timezone = $1 WHERE user_id = $2", tz, user_id
+        )
+
+
+async def clear_timezone(user_id: int) -> None:
+    async with pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET timezone = NULL, next_proactive_at = NULL, "
+            "next_proactive_kind = NULL WHERE user_id = $1",
+            user_id,
+        )
+
+
+async def mark_tz_asked(user_id: int) -> None:
+    async with pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET tz_asked_at = NOW() WHERE user_id = $1", user_id
+        )
+
+
+async def set_next_proactive(user_id: int, at: datetime | None, kind: str | None) -> None:
+    async with pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET next_proactive_at = $1, next_proactive_kind = $2 "
+            "WHERE user_id = $3",
+            at, kind, user_id,
+        )
+
+
+async def due_proactive_users() -> list[dict]:
+    async with pool().acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT user_id, timezone, next_proactive_at, next_proactive_kind
+            FROM users
+            WHERE next_proactive_at IS NOT NULL
+              AND next_proactive_at <= NOW()
+              AND is_banned = FALSE
+              AND timezone IS NOT NULL
+            """
+        )
+        return [dict(r) for r in rows]
+
+
+async def unscheduled_users_with_timezone() -> list[dict]:
+    async with pool().acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT user_id, timezone
+            FROM users
+            WHERE timezone IS NOT NULL
+              AND next_proactive_at IS NULL
+              AND is_banned = FALSE
+            """
+        )
+        return [dict(r) for r in rows]
+
+
+async def last_user_message_at(user_id: int) -> datetime | None:
+    async with pool().acquire() as conn:
+        return await conn.fetchval(
+            "SELECT MAX(created_at) FROM messages WHERE user_id = $1 AND role = 'user'",
+            user_id,
+        )
 
 
 # ---------------- Messages ----------------

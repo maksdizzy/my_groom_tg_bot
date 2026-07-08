@@ -345,3 +345,137 @@ async def test_messages_role_check_constraint():
     import asyncpg
     with pytest.raises(asyncpg.CheckViolationError):
         await db.add_message(1, "robot", "bad role")
+
+
+# ---------------- Proactive scheduling ----------------
+
+@pytest.mark.asyncio
+async def test_ensure_user_returns_proactive_fields():
+    row = await db.ensure_user(1, "a", "A")
+    assert row["timezone"] is None
+    assert row["next_proactive_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_set_timezone_round_trip():
+    await db.ensure_user(1, "a", "A")
+    await db.set_timezone(1, "Europe/Moscow")
+    profile = await db.get_profile(1)
+    assert profile["timezone"] == "Europe/Moscow"
+
+
+@pytest.mark.asyncio
+async def test_clear_timezone_also_clears_slot():
+    await db.ensure_user(1, "a", "A")
+    await db.set_timezone(1, "Europe/Moscow")
+    async with db.pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET next_proactive_at = NOW(), next_proactive_kind = 'morning' "
+            "WHERE user_id = 1"
+        )
+    await db.clear_timezone(1)
+    profile = await db.get_profile(1)
+    assert profile["timezone"] is None
+    assert await db.due_proactive_users() == []
+
+
+@pytest.mark.asyncio
+async def test_mark_tz_asked_sets_timestamp():
+    await db.ensure_user(1, "a", "A")
+    assert (await db.get_profile(1))["tz_asked_at"] is None
+    await db.mark_tz_asked(1)
+    assert (await db.get_profile(1))["tz_asked_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_set_next_proactive_round_trip_and_clear():
+    from datetime import datetime, timedelta, timezone
+
+    await db.ensure_user(1, "a", "A")
+    at = datetime.now(timezone.utc) + timedelta(hours=3)
+    await db.set_next_proactive(1, at, "evening")
+    async with db.pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT next_proactive_at, next_proactive_kind FROM users WHERE user_id = 1"
+        )
+    assert row["next_proactive_kind"] == "evening"
+    assert abs((row["next_proactive_at"] - at).total_seconds()) < 1
+
+    await db.set_next_proactive(1, None, None)
+    async with db.pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT next_proactive_at, next_proactive_kind FROM users WHERE user_id = 1"
+        )
+    assert row["next_proactive_at"] is None
+    assert row["next_proactive_kind"] is None
+
+
+@pytest.mark.asyncio
+async def test_due_proactive_users_selection_matrix():
+    # 1: due; 2: future slot; 3: banned; 4: no timezone; 5: no slot
+    for uid in (1, 2, 3, 4, 5):
+        await db.ensure_user(uid, f"u{uid}", f"U{uid}")
+    async with db.pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET timezone = 'Europe/Moscow', "
+            "next_proactive_at = NOW() - INTERVAL '1 minute', "
+            "next_proactive_kind = 'morning' WHERE user_id IN (1, 2, 3)"
+        )
+        await conn.execute(
+            "UPDATE users SET next_proactive_at = NOW() + INTERVAL '1 hour' WHERE user_id = 2"
+        )
+        await conn.execute("UPDATE users SET is_banned = TRUE WHERE user_id = 3")
+        await conn.execute(
+            "UPDATE users SET next_proactive_at = NOW() - INTERVAL '1 minute', "
+            "next_proactive_kind = 'morning' WHERE user_id = 4"  # timezone stays NULL
+        )
+        await conn.execute("UPDATE users SET timezone = 'Europe/Moscow' WHERE user_id = 5")
+
+    due = await db.due_proactive_users()
+    assert [u["user_id"] for u in due] == [1]
+    assert due[0]["timezone"] == "Europe/Moscow"
+    assert due[0]["next_proactive_kind"] == "morning"
+
+
+@pytest.mark.asyncio
+async def test_unscheduled_users_with_timezone():
+    await db.ensure_user(1, "a", "A")  # tz, no slot → selected
+    await db.ensure_user(2, "b", "B")  # no tz → not selected
+    await db.ensure_user(3, "c", "C")  # tz + slot → not selected
+    await db.set_timezone(1, "Europe/Moscow")
+    await db.set_timezone(3, "Europe/Moscow")
+    async with db.pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET next_proactive_at = NOW() + INTERVAL '1 hour', "
+            "next_proactive_kind = 'morning' WHERE user_id = 3"
+        )
+    rows = await db.unscheduled_users_with_timezone()
+    assert [r["user_id"] for r in rows] == [1]
+
+
+@pytest.mark.asyncio
+async def test_last_user_message_at_ignores_assistant():
+    await db.ensure_user(1, "a", "A")
+    assert await db.last_user_message_at(1) is None
+    await db.add_message(1, "assistant", "я написал первым")
+    assert await db.last_user_message_at(1) is None
+    await db.add_message(1, "user", "привет")
+    assert await db.last_user_message_at(1) is not None
+
+
+@pytest.mark.asyncio
+async def test_reset_user_preserves_timezone_and_slot():
+    await db.ensure_user(1, "a", "A")
+    await db.set_timezone(1, "Europe/Moscow")
+    async with db.pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET next_proactive_at = NOW() + INTERVAL '1 hour', "
+            "next_proactive_kind = 'morning' WHERE user_id = 1"
+        )
+    await db.reset_user(1)
+    async with db.pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT timezone, next_proactive_at FROM users WHERE user_id = 1"
+        )
+    assert row["timezone"] == "Europe/Moscow"
+    assert row["next_proactive_at"] is not None

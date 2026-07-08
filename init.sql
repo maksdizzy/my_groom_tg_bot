@@ -1,19 +1,30 @@
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS users (
-    user_id           BIGINT PRIMARY KEY,
-    tg_username       TEXT,
-    first_name        TEXT,
-    created_at        TIMESTAMPTZ DEFAULT NOW(),
-    is_banned         BOOLEAN     DEFAULT FALSE,
-    summary           TEXT        DEFAULT '',
-    summary_at_msg_id BIGINT      NOT NULL DEFAULT 0,
-    facts_json        TEXT        NOT NULL DEFAULT '{}'
+    user_id             BIGINT PRIMARY KEY,
+    tg_username         TEXT,
+    first_name          TEXT,
+    created_at          TIMESTAMPTZ DEFAULT NOW(),
+    is_banned           BOOLEAN     DEFAULT FALSE,
+    summary             TEXT        DEFAULT '',
+    summary_at_msg_id   BIGINT      NOT NULL DEFAULT 0,
+    facts_json          TEXT        NOT NULL DEFAULT '{}',
+    timezone            TEXT,
+    tz_asked_at         TIMESTAMPTZ,
+    next_proactive_at   TIMESTAMPTZ,
+    next_proactive_kind TEXT
 );
 
 -- Idempotent migrations for pre-existing installations
-ALTER TABLE users ADD COLUMN IF NOT EXISTS summary_at_msg_id BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE users ADD COLUMN IF NOT EXISTS facts_json        TEXT   NOT NULL DEFAULT '{}';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS summary_at_msg_id   BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS facts_json          TEXT   NOT NULL DEFAULT '{}';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone            TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS tz_asked_at         TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS next_proactive_at   TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS next_proactive_kind TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_users_next_proactive
+    ON users (next_proactive_at) WHERE next_proactive_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS messages (
     id         BIGSERIAL PRIMARY KEY,

@@ -1,6 +1,7 @@
 """End-to-end-ish test of the message handler with mocked LLM and Telegram surface."""
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -26,6 +27,20 @@ def _mute_embeddings(monkeypatch):
     monkeypatch.setattr(embeddings, "embed_text", fake_embed_text)
     monkeypatch.setattr(embeddings, "embed_pair", fake_embed_pair)
     yield
+
+
+@pytest.fixture(autouse=True)
+async def _mute_tz_extraction(monkeypatch):
+    """on_text fires a background timezone-extraction task while the user has no
+    timezone; without this mock it would hit the real OpenRouter API. The teardown
+    sleep lets pending background tasks finish while the mock is still active."""
+
+    async def fake_extract_timezone(dialog, now_utc):
+        return None
+
+    monkeypatch.setattr(llm, "extract_timezone", fake_extract_timezone)
+    yield
+    await asyncio.sleep(0.05)
 
 
 def _make_message(text: str, user_id: int = 42, username: str = "u", first_name: str = "U"):
@@ -273,7 +288,7 @@ async def test_maybe_summarize_skips_below_delta(monkeypatch):
 
     async def fake_se(new_msgs, prev_sum, prev_facts):
         calls.append(len(new_msgs))
-        return "summary", {}
+        return "summary", {}, None
 
     monkeypatch.setattr(llm, "summarize_and_extract", fake_se)
     monkeypatch.setattr(config, "SUMMARIZE_AFTER", 5)
@@ -331,3 +346,151 @@ async def test_isolation_two_users_separate_context(monkeypatch):
     h2 = await db.recent_messages(2, 20)
     assert all("u2" not in m["content"] for m in h1)
     assert all("u1" not in m["content"] for m in h2)
+
+
+# ---------------- Timezone acquisition flow ----------------
+
+@pytest.mark.asyncio
+async def test_tz_question_injected_for_new_user(monkeypatch):
+    captured: list[list[dict]] = []
+
+    async def fake_chat(messages, **kw):
+        captured.append(messages)
+        return "ok"
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    await bot.on_text(_make_message("привет"))
+    sys = captured[0][0]["content"]
+    assert "часовом поясе" in sys
+
+
+@pytest.mark.asyncio
+async def test_tz_question_absent_when_timezone_known(monkeypatch):
+    captured: list[list[dict]] = []
+
+    async def fake_chat(messages, **kw):
+        captured.append(messages)
+        return "ok"
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    await db.ensure_user(42, "u", "U")
+    await db.set_timezone(42, "Europe/Moscow")
+    await bot.on_text(_make_message("привет"))
+    sys = captured[0][0]["content"]
+    assert "часовом поясе" not in sys
+
+
+@pytest.mark.asyncio
+async def test_tz_question_throttled_after_first_ask(monkeypatch):
+    captured: list[list[dict]] = []
+
+    async def fake_chat(messages, **kw):
+        captured.append(messages)
+        return "ok"
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    await bot.on_text(_make_message("первое"))
+    await bot.on_text(_make_message("второе"))
+    assert "часовом поясе" in captured[0][0]["content"]
+    assert "часовом поясе" not in captured[1][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_tz_question_reasked_after_reask_period(monkeypatch):
+    captured: list[list[dict]] = []
+
+    async def fake_chat(messages, **kw):
+        captured.append(messages)
+        return "ok"
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    await db.ensure_user(42, "u", "U")
+    async with db.pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET tz_asked_at = NOW() - INTERVAL '4 days' WHERE user_id = 42"
+        )
+    await bot.on_text(_make_message("привет"))
+    assert "часовом поясе" in captured[0][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_tz_extracted_and_slot_armed_after_reply(monkeypatch):
+    async def fake_chat(messages, **kw):
+        return "ответ"
+
+    async def fake_extract(dialog, now_utc):
+        return "Europe/Moscow"
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    monkeypatch.setattr(llm, "extract_timezone", fake_extract)
+
+    await bot.on_text(_make_message("я в Москве, сейчас 15:30"))
+
+    # Wait for the background extraction task to settle
+    for _ in range(20):
+        await asyncio.sleep(0.05)
+        async with db.pool().acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT timezone, next_proactive_at, next_proactive_kind "
+                "FROM users WHERE user_id = 42"
+            )
+        if row and row["timezone"]:
+            break
+    else:
+        pytest.fail("Background tz-extraction task did not persist timezone in time")
+
+    assert row["timezone"] == "Europe/Moscow"
+    assert row["next_proactive_at"] is not None
+    assert row["next_proactive_kind"] in ("morning", "evening")
+    from datetime import datetime, timezone as _tz
+    assert row["next_proactive_at"] > datetime.now(_tz.utc)
+
+
+@pytest.mark.asyncio
+async def test_invalid_tz_from_llm_not_stored(monkeypatch):
+    async def fake_chat(messages, **kw):
+        return "ответ"
+
+    async def fake_extract(dialog, now_utc):
+        return "Mars/Olympus"
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    monkeypatch.setattr(llm, "extract_timezone", fake_extract)
+
+    await bot.on_text(_make_message("не скажу где я"))
+    await asyncio.sleep(0.2)
+
+    async with db.pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT timezone, next_proactive_at FROM users WHERE user_id = 42"
+        )
+    assert row["timezone"] is None
+    assert row["next_proactive_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_slot_rearmed_on_incoming_message_when_cleared(monkeypatch):
+    async def fake_chat(messages, **kw):
+        return "ок"
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    # tz known, but slot cleared (e.g. after a Forbidden send)
+    await db.ensure_user(42, "u", "U")
+    await db.set_timezone(42, "Europe/Moscow")
+    await bot.on_text(_make_message("я вернулась"))
+
+    for _ in range(20):
+        await asyncio.sleep(0.05)
+        async with db.pool().acquire() as conn:
+            at = await conn.fetchval(
+                "SELECT next_proactive_at FROM users WHERE user_id = 42"
+            )
+        if at is not None:
+            break
+    else:
+        pytest.fail("ensure_scheduled did not re-arm the slot in time")

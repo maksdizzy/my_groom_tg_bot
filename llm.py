@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime
 
 from openai import AsyncOpenAI
 from tenacity import (
@@ -83,9 +84,11 @@ async def summarize_and_extract(
     new_messages: list[dict],
     previous_summary: str,
     previous_facts: dict,
-) -> tuple[str, dict]:
-    """Return (updated_summary, updated_facts).
+) -> tuple[str, dict, str | None]:
+    """Return (updated_summary, updated_facts, timezone_or_none).
 
+    timezone is only non-None when the NEW messages imply the user first named
+    or changed her city/timezone; the caller validates it via tzutil.
     On parse failure falls back to a pure-summary call so we never lose progress.
     """
     sys = (
@@ -102,6 +105,10 @@ async def summarize_and_extract(
         "preferences, recurring_moods, important_people, important_dates, hobbies, notes\n"
         "Любой топик опционален. Значения — короткие строки до 200 символов. "
         "Объединяй старые факты с новой инфой; убирай явно устаревшее.\n\n"
+        "Дополнительно: если из НОВЫХ сообщений явно следует, что собеседница впервые "
+        'назвала или сменила город/часовой пояс ("я переехала", "я теперь в Тбилиси") — '
+        'добавь в JSON поле "timezone" (IANA-имя вроде "Europe/Moscow" или смещение '
+        '"+05:00"). Если про часовой пояс ничего нового нет — НЕ включай это поле.\n\n'
         "Никакого текста вне JSON. Ничего не комментируй."
     )
 
@@ -125,7 +132,7 @@ async def summarize_and_extract(
     if parsed is None:
         log.warning("summarize_and_extract: could not parse JSON, falling back to pure-summary mode")
         new_summary = await _summarize_only(new_messages, previous_summary)
-        return _truncate(new_summary, config.SUMMARY_MAX_CHARS), previous_facts or {}
+        return _truncate(new_summary, config.SUMMARY_MAX_CHARS), previous_facts or {}, None
 
     new_summary = str(parsed.get("summary") or "").strip()
     raw_facts = parsed.get("facts") or {}
@@ -140,9 +147,46 @@ async def summarize_and_extract(
             if sv:
                 new_facts[k.strip()[:64]] = sv[:200]
 
+    raw_tz = parsed.get("timezone")
+    new_tz = raw_tz.strip() if isinstance(raw_tz, str) and raw_tz.strip() else None
+
     new_summary = _truncate(new_summary, config.SUMMARY_MAX_CHARS)
     new_facts = _trim_facts(new_facts, config.FACTS_MAX_CHARS)
-    return new_summary, new_facts
+    return new_summary, new_facts, new_tz
+
+
+async def extract_timezone(dialog: list[dict], now_utc: datetime) -> str | None:
+    """Extract the user's timezone from a dialog fragment.
+
+    Returns the raw model answer (IANA name or "+HH:MM") or None; the caller
+    is responsible for validation via tzutil.parse_timezone.
+    """
+    sys = (
+        "Ты — парсер часового пояса. По фрагменту диалога определи часовой пояс "
+        "собеседницы (реплики с ролью user).\n"
+        f"Текущее время UTC: {now_utc:%Y-%m-%d %H:%M}.\n"
+        "Правила:\n"
+        '- Если она назвала город или страну — верни IANA-имя зоны, например '
+        '"Europe/Moscow" или "Asia/Yekaterinburg".\n'
+        '- Если она назвала только своё текущее время (например "у меня сейчас 15:30") — '
+        'вычисли смещение от UTC, округли до 30 минут, верни в формате "+05:00" или "-03:30".\n'
+        "- Если данных недостаточно, они противоречивы или она отказалась отвечать — верни null.\n"
+        'Верни СТРОГО валидный JSON без пояснений: {"timezone": "Europe/Moscow"} '
+        'или {"timezone": "+05:00"} или {"timezone": null}'
+    )
+    block = "\n".join(
+        f"{m['role']}: {m['content']}" for m in dialog if m.get("role") in ("user", "assistant")
+    )
+    raw = await chat(
+        [{"role": "system", "content": sys}, {"role": "user", "content": block}],
+        temperature=0.0,
+        max_tokens=100,
+    )
+    parsed = _extract_json(raw)
+    if not parsed:
+        return None
+    tz = parsed.get("timezone")
+    return tz.strip() if isinstance(tz, str) and tz.strip() else None
 
 
 async def _summarize_only(new_messages: list[dict], previous_summary: str) -> str:

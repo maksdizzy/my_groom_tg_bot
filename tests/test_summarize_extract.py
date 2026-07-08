@@ -59,13 +59,14 @@ async def test_summarize_and_extract_happy_path(monkeypatch):
         return '{"summary": "Maria грустит после работы", "facts": {"name": "Maria", "work": "designer"}}'
 
     monkeypatch.setattr(llm, "chat", fake_chat)
-    summary, facts = await llm.summarize_and_extract(
+    summary, facts, tz = await llm.summarize_and_extract(
         [{"role": "user", "content": "плохой день"}],
         previous_summary="",
         previous_facts={},
     )
     assert "Maria" in summary
     assert facts == {"name": "Maria", "work": "designer"}
+    assert tz is None
 
 
 @pytest.mark.asyncio
@@ -80,7 +81,7 @@ async def test_summarize_and_extract_falls_back_on_bad_json(monkeypatch):
         return "Просто резюме про Марию"
 
     monkeypatch.setattr(llm, "chat", fake_chat)
-    summary, facts = await llm.summarize_and_extract(
+    summary, facts, tz = await llm.summarize_and_extract(
         [{"role": "user", "content": "что-то"}],
         previous_summary="старое",
         previous_facts={"name": "Maria"},
@@ -88,6 +89,7 @@ async def test_summarize_and_extract_falls_back_on_bad_json(monkeypatch):
     assert "Мари" in summary
     # Facts should be preserved from previous on fallback
     assert facts == {"name": "Maria"}
+    assert tz is None
     assert len(calls) == 2
 
 
@@ -100,7 +102,7 @@ async def test_summarize_and_extract_truncates_long_summary(monkeypatch):
         return json.dumps({"summary": long_summary, "facts": {}})
 
     monkeypatch.setattr(llm, "chat", fake_chat)
-    summary, _ = await llm.summarize_and_extract([], "", {})
+    summary, _, _ = await llm.summarize_and_extract([], "", {})
 
     import config
     assert len(summary) <= config.SUMMARY_MAX_CHARS
@@ -112,5 +114,54 @@ async def test_summarize_and_extract_filters_invalid_fact_values(monkeypatch):
         return '{"summary": "x", "facts": {"name": "M", "work": null, "x": "", "ok": "yes"}}'
 
     monkeypatch.setattr(llm, "chat", fake_chat)
-    _, facts = await llm.summarize_and_extract([], "", {})
+    _, facts, _ = await llm.summarize_and_extract([], "", {})
     assert facts == {"name": "M", "ok": "yes"}
+
+
+@pytest.mark.asyncio
+async def test_summarize_and_extract_returns_timezone_when_present(monkeypatch):
+    async def fake_chat(messages, **kw):
+        return '{"summary": "s", "facts": {}, "timezone": "Asia/Tbilisi"}'
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    _, _, tz = await llm.summarize_and_extract([], "", {})
+    assert tz == "Asia/Tbilisi"
+
+
+@pytest.mark.asyncio
+async def test_extract_timezone_happy_path(monkeypatch):
+    from datetime import datetime, timezone
+
+    captured = {}
+
+    async def fake_chat(messages, **kw):
+        captured["messages"] = messages
+        return '{"timezone": "Europe/Moscow"}'
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    tz = await llm.extract_timezone(
+        [{"role": "user", "content": "я в Москве"}],
+        datetime(2026, 7, 8, 12, 0, tzinfo=timezone.utc),
+    )
+    assert tz == "Europe/Moscow"
+    assert "2026-07-08 12:00" in captured["messages"][0]["content"]
+    assert "я в Москве" in captured["messages"][1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_extract_timezone_null_and_garbage(monkeypatch):
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 7, 8, 12, 0, tzinfo=timezone.utc)
+
+    async def fake_null(messages, **kw):
+        return '{"timezone": null}'
+
+    monkeypatch.setattr(llm, "chat", fake_null)
+    assert await llm.extract_timezone([], now) is None
+
+    async def fake_garbage(messages, **kw):
+        return "модель ушла в отказ"
+
+    monkeypatch.setattr(llm, "chat", fake_garbage)
+    assert await llm.extract_timezone([], now) is None

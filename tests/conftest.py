@@ -14,6 +14,7 @@ os.environ.setdefault("SUMMARIZE_AFTER", "10")
 os.environ.setdefault("MAX_MESSAGE_CHARS", "2000")
 os.environ.setdefault("RATE_LIMIT_PER_MIN", "3")
 os.environ.setdefault("RATE_LIMIT_PER_DAY", "10")
+os.environ.setdefault("PROACTIVE_ENABLED", "1")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

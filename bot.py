@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 
 from aiogram import Bot, Dispatcher
 from aiogram.enums import ChatAction
@@ -14,19 +13,8 @@ import db
 import guardrails
 import llm
 import memory
-
-_MD_BOLD = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
-_MD_ITALIC_UNDERSCORE = re.compile(r"__(.+?)__", re.DOTALL)
-
-
-def sanitize_reply(text: str) -> str:
-    """Strip markdown formatting and normalize dashes for plain-text Telegram delivery."""
-    if not text:
-        return text
-    text = _MD_BOLD.sub(r"\1", text)
-    text = _MD_ITALIC_UNDERSCORE.sub(r"\1", text)
-    text = text.replace("—", "-").replace("–", "-")
-    return text
+import proactive
+from sanitize import sanitize_reply
 
 logging.basicConfig(
     level=logging.INFO,
@@ -83,6 +71,14 @@ async def on_text(message: Message) -> None:
     if user_row.get("is_banned"):
         return
 
+    if (
+        config.PROACTIVE_ENABLED
+        and user_row.get("timezone")
+        and user_row.get("next_proactive_at") is None
+    ):
+        # Re-arm the slot (cleared after a Forbidden send, or set via manual SQL).
+        asyncio.create_task(proactive.ensure_scheduled(user_id, user_row["timezone"]))
+
     text = message.text.strip()
 
     guard = guardrails.check_text(text)
@@ -119,8 +115,16 @@ async def on_text(message: Message) -> None:
 
     await message.answer(reply)
 
-    asyncio.create_task(memory.maybe_summarize_and_extract(user_id))
+    asyncio.create_task(_summarize_then_apply_tz(user_id))
     asyncio.create_task(memory.embed_last_pair(user_id, user_msg_id, assistant_msg_id))
+    if config.PROACTIVE_ENABLED and not user_row.get("timezone"):
+        asyncio.create_task(proactive.maybe_extract_timezone(user_id))
+
+
+async def _summarize_then_apply_tz(user_id: int) -> None:
+    tz_raw = await memory.maybe_summarize_and_extract(user_id)
+    if tz_raw:
+        await proactive.apply_timezone(user_id, tz_raw)
 
 
 async def _periodic_prune() -> None:
@@ -132,15 +136,32 @@ async def _periodic_prune() -> None:
         await asyncio.sleep(3600)
 
 
+async def _periodic_proactive(bot: Bot) -> None:
+    while True:
+        try:
+            sent = await proactive.run_pass(bot)
+            if sent:
+                log.info("Proactive pass: %d message(s) sent", sent)
+        except Exception as e:
+            log.warning("Proactive pass failed: %s", e)
+        await asyncio.sleep(config.PROACTIVE_TICK_SECONDS)
+
+
 async def main() -> None:
     await db.init()
     bot = Bot(token=config.TELEGRAM_BOT_TOKEN)
     pruner = asyncio.create_task(_periodic_prune())
+    scheduler: asyncio.Task | None = None
+    if config.PROACTIVE_ENABLED:
+        await proactive.ensure_all_scheduled()
+        scheduler = asyncio.create_task(_periodic_proactive(bot))
     try:
         log.info("Bot starting (model=%s)", config.OPENROUTER_MODEL)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         pruner.cancel()
+        if scheduler is not None:
+            scheduler.cancel()
         await bot.session.close()
         await db.close()
 

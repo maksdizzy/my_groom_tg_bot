@@ -2,13 +2,47 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 
 import config
 import db
 import embeddings
 import llm
+import tzutil
 
 log = logging.getLogger(__name__)
+
+TZ_REASK_DAYS = 3
+
+_TZ_QUESTION_PROMPT = (
+    "Ты пока не знаешь, в каком часовом поясе она живёт. Мягко и естественно, "
+    "в своём стиле, узнай в этом ответе, сколько у неё сейчас времени или в каком "
+    "она городе — например: «кстати, а сколько у тебя сейчас времени? не хочу "
+    "однажды разбудить тебя сообщением». Один короткий вопрос, встроенный в "
+    "обычный ответ. Не превращай в анкету, не объясняй технических причин. "
+    "Если она уже отказывалась отвечать — не дави и не спрашивай снова."
+)
+
+_PROACTIVE_PROMPTS = {
+    tzutil.MORNING: (
+        "Сейчас у неё утро, местное время {local_time}. Она тебе ничего не писала — "
+        "ты пишешь первым. Напиши короткое (1-3 предложения) тёплое утреннее "
+        "сообщение в своём стиле: пожелай доброго утра и спроси что-нибудь живое — "
+        "как спалось, что снилось, какие планы на день. Опирайся на то, что знаешь "
+        "о ней и о чём вы говорили в последнее время, но не пересказывай это. "
+        "Обязательно напиши иначе, чем твои прошлые утренние сообщения из истории. "
+        "Не извиняйся, что пишешь первым, и не упоминай, что это запланированное "
+        "сообщение."
+    ),
+    tzutil.EVENING: (
+        "Сейчас у неё вечер, местное время {local_time}. Она тебе ничего не писала — "
+        "ты пишешь первым. Напиши короткое (1-3 предложения) тёплое вечернее "
+        "сообщение в своём стиле: спроси, как прошёл её день, поддержи, пожелай "
+        "уютного вечера. Опирайся на контекст ваших разговоров, но без пересказа. "
+        "Обязательно напиши иначе, чем твои прошлые вечерние сообщения из истории. "
+        "Не извиняйся, что пишешь первым."
+    ),
+}
 
 
 def _format_facts(facts: dict) -> str:
@@ -23,10 +57,8 @@ def _format_facts(facts: dict) -> str:
     return "\n".join(lines)
 
 
-async def build_messages(user_id: int, user_text: str) -> list[dict]:
-    profile = await db.get_profile(user_id)
-    history = await db.recent_messages(user_id, config.HISTORY_WINDOW)
-
+def _base_parts(profile: dict) -> list[str]:
+    """Shared system-prompt layers: style, identity, facts, summary."""
     parts: list[str] = [config.SYSTEM_PROMPT]
 
     name = (profile.get("first_name") or "").strip()
@@ -54,6 +86,29 @@ async def build_messages(user_id: int, user_text: str) -> list[dict]:
     summary = (profile.get("summary") or "").strip()
     if summary:
         parts.append("Резюме предыдущих разговоров:\n" + summary)
+
+    return parts
+
+
+def _tz_question_due(profile: dict) -> bool:
+    if not config.PROACTIVE_ENABLED or profile.get("timezone") is not None:
+        return False
+    asked_at = profile.get("tz_asked_at")
+    if asked_at is None:
+        return True
+    return datetime.now(timezone.utc) - asked_at > timedelta(days=TZ_REASK_DAYS)
+
+
+async def build_messages(user_id: int, user_text: str) -> list[dict]:
+    profile = await db.get_profile(user_id)
+    history = await db.recent_messages(user_id, config.HISTORY_WINDOW)
+
+    parts = _base_parts(profile)
+
+    if _tz_question_due(profile):
+        parts.append(_TZ_QUESTION_PROMPT)
+        # Write-on-read: throttles the question without changing the call contract.
+        await db.mark_tz_asked(user_id)
 
     retrieved = await _retrieve(user_id, user_text, history)
     if retrieved:
@@ -106,19 +161,22 @@ async def _retrieve(user_id: int, user_text: str, history: list[dict]) -> str:
     return "\n".join(lines)
 
 
-async def maybe_summarize_and_extract(user_id: int) -> None:
+async def maybe_summarize_and_extract(user_id: int) -> str | None:
     """Incremental summarization + fact extraction.
 
     Triggers when at least SUMMARIZE_EVERY unsummarized messages exist outside
     the recent window, AND total non-system message count is past SUMMARIZE_AFTER.
+
+    Returns the raw timezone string when the LLM detected a new/changed one
+    (the caller applies it via proactive.apply_timezone), else None.
     """
     total = await db.count_messages(user_id)
     if total <= config.SUMMARIZE_AFTER:
-        return
+        return None
 
     new_msgs = await db.unsummarized_messages(user_id, exclude_recent=config.HISTORY_WINDOW)
     if len(new_msgs) < config.SUMMARIZE_EVERY:
-        return
+        return None
 
     profile = await db.get_profile(user_id)
     previous_summary = profile.get("summary") or ""
@@ -130,12 +188,12 @@ async def maybe_summarize_and_extract(user_id: int) -> None:
         previous_facts = {}
 
     try:
-        new_summary, new_facts = await llm.summarize_and_extract(
+        new_summary, new_facts, new_tz = await llm.summarize_and_extract(
             new_msgs, previous_summary, previous_facts
         )
     except Exception as e:
         log.warning("summarize_and_extract failed for user %s: %s", user_id, e)
-        return
+        return None
 
     last_id = max(int(m["id"]) for m in new_msgs)
     await db.mark_summarized(
@@ -148,6 +206,22 @@ async def maybe_summarize_and_extract(user_id: int) -> None:
         "Summarized user=%s, msgs=%d, summary_len=%d, facts=%d, last_id=%d",
         user_id, len(new_msgs), len(new_summary), len(new_facts), last_id,
     )
+    return new_tz
+
+
+async def build_proactive_messages(user_id: int, kind: str, local_time_str: str) -> list[dict]:
+    """Message list for a bot-initiated greeting: shared layers + history +
+    a trailing system instruction. No retrieval (nothing to embed) and no user turn."""
+    profile = await db.get_profile(user_id)
+    history = await db.recent_messages(user_id, config.HISTORY_WINDOW)
+
+    parts = _base_parts(profile)
+    instruction = _PROACTIVE_PROMPTS[kind].format(local_time=local_time_str)
+
+    messages: list[dict] = [{"role": "system", "content": "\n\n".join(parts)}]
+    messages.extend({"role": m["role"], "content": m["content"]} for m in history)
+    messages.append({"role": "system", "content": instruction})
+    return messages
 
 
 async def embed_last_pair(user_id: int, user_msg_id: int, assistant_msg_id: int) -> None:
