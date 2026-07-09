@@ -12,15 +12,16 @@ import tzutil
 
 log = logging.getLogger(__name__)
 
-TZ_REASK_DAYS = 3
+TZ_REASK_DAYS = 1
 
 _TZ_QUESTION_PROMPT = (
-    "Ты пока не знаешь, в каком часовом поясе она живёт. Мягко и естественно, "
-    "в своём стиле, узнай в этом ответе, сколько у неё сейчас времени или в каком "
-    "она городе — например: «кстати, а сколько у тебя сейчас времени? не хочу "
-    "однажды разбудить тебя сообщением». Один короткий вопрос, встроенный в "
-    "обычный ответ. Не превращай в анкету, не объясняй технических причин. "
-    "Если она уже отказывалась отвечать — не дави и не спрашивай снова."
+    "Важно: ты пока не знаешь, в каком часовом поясе она живёт, а без этого не "
+    "сможешь писать ей первым по утрам. В этом ответе ОБЯЗАТЕЛЬНО, помимо реакции "
+    "на её сообщение, мягко и в своём стиле спроси, сколько у неё сейчас времени "
+    "или в каком она городе — например: «кстати, солнышко, а сколько у тебя сейчас "
+    "времени? хочу знать, когда у тебя утро, чтобы не разбудить». Встрой вопрос "
+    "естественно, не превращай в анкету и не объясняй технических причин. "
+    "Только если она уже явно отказывалась отвечать — не спрашивай."
 )
 
 _PROACTIVE_PROMPTS = {
@@ -105,11 +106,6 @@ async def build_messages(user_id: int, user_text: str) -> list[dict]:
 
     parts = _base_parts(profile)
 
-    if _tz_question_due(profile):
-        parts.append(_TZ_QUESTION_PROMPT)
-        # Write-on-read: throttles the question without changing the call contract.
-        await db.mark_tz_asked(user_id)
-
     retrieved = await _retrieve(user_id, user_text, history)
     if retrieved:
         parts.append(
@@ -120,6 +116,14 @@ async def build_messages(user_id: int, user_text: str) -> list[dict]:
     messages: list[dict] = [{"role": "system", "content": "\n\n".join(parts)}]
     messages.extend({"role": m["role"], "content": m["content"]} for m in history)
     messages.append({"role": "user", "content": user_text})
+
+    if _tz_question_due(profile):
+        # Trailing position: models follow end-of-context instructions far more
+        # reliably than ones buried inside the big system prompt.
+        messages.append({"role": "system", "content": _TZ_QUESTION_PROMPT})
+        # Write-on-read: throttles the question without changing the call contract.
+        await db.mark_tz_asked(user_id)
+
     return messages
 
 

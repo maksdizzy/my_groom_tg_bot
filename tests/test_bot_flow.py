@@ -76,9 +76,10 @@ async def test_normal_flow_records_and_replies(monkeypatch):
     roles_contents = [(m["role"], m["content"]) for m in history]
     assert roles_contents == [("user", "Привет!"), ("assistant", "Привет, моя хорошая.")]
 
-    # System prompt + just the new user message (no prior history)
+    # System prompt + the new user message (+ trailing tz question for a new user)
     assert captured[0][0]["role"] == "system"
-    assert captured[0][-1] == {"role": "user", "content": "Привет!"}
+    user_turns = [m for m in captured[0] if m["role"] == "user"]
+    assert user_turns[-1] == {"role": "user", "content": "Привет!"}
 
 
 @pytest.mark.asyncio
@@ -316,8 +317,9 @@ async def test_isolation_two_users_separate_context(monkeypatch):
     captured: dict[int, list[list[dict]]] = {1: [], 2: []}
 
     async def fake_chat(messages, **kw):
-        # Map by content of last user message
-        last = messages[-1]["content"]
+        # Map by content of last user-role message (a trailing system message
+        # with the tz question may follow it)
+        last = [m for m in messages if m["role"] == "user"][-1]["content"]
         if last.startswith("u1"):
             captured[1].append(messages)
         else:
@@ -361,8 +363,10 @@ async def test_tz_question_injected_for_new_user(monkeypatch):
     monkeypatch.setattr(llm, "chat", fake_chat)
 
     await bot.on_text(_make_message("привет"))
-    sys = captured[0][0]["content"]
-    assert "часовом поясе" in sys
+    # The question rides as a TRAILING system message (end-of-context compliance)
+    trailing = captured[0][-1]
+    assert trailing["role"] == "system"
+    assert "часовом поясе" in trailing["content"]
 
 
 @pytest.mark.asyncio
@@ -378,8 +382,8 @@ async def test_tz_question_absent_when_timezone_known(monkeypatch):
     await db.ensure_user(42, "u", "U")
     await db.set_timezone(42, "Europe/Moscow")
     await bot.on_text(_make_message("привет"))
-    sys = captured[0][0]["content"]
-    assert "часовом поясе" not in sys
+    assert captured[0][-1]["role"] == "user"
+    assert all("часовом поясе" not in m["content"] for m in captured[0])
 
 
 @pytest.mark.asyncio
@@ -394,8 +398,8 @@ async def test_tz_question_throttled_after_first_ask(monkeypatch):
 
     await bot.on_text(_make_message("первое"))
     await bot.on_text(_make_message("второе"))
-    assert "часовом поясе" in captured[0][0]["content"]
-    assert "часовом поясе" not in captured[1][0]["content"]
+    assert "часовом поясе" in captured[0][-1]["content"]
+    assert all("часовом поясе" not in m["content"] for m in captured[1])
 
 
 @pytest.mark.asyncio
@@ -411,10 +415,10 @@ async def test_tz_question_reasked_after_reask_period(monkeypatch):
     await db.ensure_user(42, "u", "U")
     async with db.pool().acquire() as conn:
         await conn.execute(
-            "UPDATE users SET tz_asked_at = NOW() - INTERVAL '4 days' WHERE user_id = 42"
+            "UPDATE users SET tz_asked_at = NOW() - INTERVAL '2 days' WHERE user_id = 42"
         )
     await bot.on_text(_make_message("привет"))
-    assert "часовом поясе" in captured[0][0]["content"]
+    assert "часовом поясе" in captured[0][-1]["content"]
 
 
 @pytest.mark.asyncio
